@@ -91,6 +91,8 @@ type Reader struct {
 	src         io.Reader
 	buf         []byte // scratch space for reading from src
 	in          []byte // current chunk to decode; usually aliases buf
+	srcErr      error  // error returned by src with its last chunk, still unreported
+	srcDone     bool   // src returned a terminal error; don't expect more input
 
 	state        int
 	loop_counter int

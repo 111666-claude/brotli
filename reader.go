@@ -68,6 +68,8 @@ func (r *Reader) Reset(src io.Reader) error {
 	decoderStateInit(r)
 	r.large_window = r.largeWindow
 	r.src = src
+	r.srcErr = nil
+	r.srcDone = false
 	if r.buf == nil {
 		r.buf = make([]byte, readBufSize)
 	}
@@ -75,17 +77,60 @@ func (r *Reader) Reset(src io.Reader) error {
 	return nil
 }
 
+// srcError returns the error that made the source stop providing input.
+// An io.EOF before the decoder reached stateDone means the compressed stream
+// was cut short, so it is reported as io.ErrUnexpectedEOF. Any other error
+// (typically a transport error returned alongside the final bytes) is
+// returned unchanged so callers can recognize it with errors.Is.
+func (r *Reader) srcError() error {
+	if r.srcErr == io.EOF && r.state != stateDone {
+		return io.ErrUnexpectedEOF
+	}
+	return r.srcErr
+}
+
+// readSrc performs one read from the underlying source. It fills r.in with
+// any data the source returned. If the source returns an error along with
+// data, the error is remembered but not returned: the data is decoded first
+// and the error only surfaces if the decoder needs more input. It must only
+// be called while srcDone is false.
+func (r *Reader) readSrc() error {
+	m, readErr := r.src.Read(r.buf)
+	if m > 0 {
+		r.in = r.buf[:m]
+		if readErr != nil {
+			r.srcErr = readErr
+			r.srcDone = true
+		}
+		return nil
+	}
+	if readErr == nil {
+		// A (0, nil) read is not terminal; proxy it to the caller.
+		return nil
+	}
+	r.srcDone = true
+	r.srcErr = readErr
+	return r.srcError()
+}
+
 func (r *Reader) Read(p []byte) (n int, err error) {
 	if !decoderHasMoreOutput(r) && len(r.in) == 0 {
-		m, readErr := r.src.Read(r.buf)
-		if m == 0 {
-			if readErr == io.EOF && r.state != stateDone {
-				readErr = io.ErrUnexpectedEOF
+		if r.srcDone {
+			if r.state == stateDone {
+				// The decoded stream is complete, so any error the source
+				// reported with its last chunk concerns bytes after the
+				// stream and is not an error of this stream.
+				return 0, io.EOF
 			}
-			// If readErr is `nil`, we just proxy underlying stream behavior.
-			return 0, readErr
+			return 0, r.srcError()
 		}
-		r.in = r.buf[:m]
+		if err := r.readSrc(); err != nil {
+			return 0, err
+		}
+		if len(r.in) == 0 {
+			// The source returned (0, nil): proxy it.
+			return 0, nil
+		}
 	}
 
 	if len(p) == 0 {
@@ -128,14 +173,19 @@ func (r *Reader) Read(p []byte) (n int, err error) {
 		}
 
 		// Top off the buffer.
-		encN, err := r.src.Read(r.buf)
-		if encN == 0 {
-			// Not enough data to complete decoding.
-			if err == io.EOF {
-				return 0, io.ErrUnexpectedEOF
+		if r.srcDone {
+			// Decoding needs more input, but the source already ended.
+			if r.state == stateDone {
+				return 0, io.EOF
 			}
+			return 0, r.srcError()
+		}
+		if err := r.readSrc(); err != nil {
 			return 0, err
 		}
-		r.in = r.buf[:encN]
+		if len(r.in) == 0 {
+			// The source returned (0, nil): proxy it.
+			return 0, nil
+		}
 	}
 }
